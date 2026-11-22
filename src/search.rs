@@ -5,21 +5,21 @@
     This file handles the management and logic of searching
 */
 
-use std::{sync::{Arc, atomic::{Ordering, AtomicBool}, mpsc::{Receiver, Sender, TryRecvError}}};
+use std::{sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{Receiver, Sender, TryRecvError}}, time::{Duration, Instant}};
 
 use crate::{board::{self, BLACK, Board, Move, WHITE, apply_move}, evaluation::evaluate, moves::legal_moves};
 
 #[derive(Default)]
 pub(crate) struct SearchLimits {
-    pub(crate) wtime: Option<i64>,
-    pub(crate) btime: Option<i64>,
-    pub(crate) winc: Option<u32>,
-    pub(crate) binc: Option<u32>,
-    pub(crate) movestogo: Option<u32>,
+    pub(crate) wtime: Option<i64>, //
+    pub(crate) btime: Option<i64>, //
+    pub(crate) winc: Option<u32>, //x
+    pub(crate) binc: Option<u32>, //x
+    pub(crate) movestogo: Option<u32>, //x
     pub(crate) movetime: Option<u32>,
-    pub(crate) depth: Option<u32>,
-    pub(crate) maxnodes: Option<u64>,
-    pub(crate) infinite: bool
+    pub(crate) depth: Option<u32>, //
+    pub(crate) maxnodes: Option<u64>, //
+    pub(crate) infinite: bool //?
 }
 
 pub(crate) enum SearchCommand {
@@ -35,7 +35,7 @@ pub(crate) fn passive(rx: Receiver<SearchCommand>, tx: Sender<Option<Move>>, sto
             match msg {
                 //recieved board from main with limits
                 SearchCommand::Go(b, lim) => {
-                    let bestmove = search(b, lim.depth.unwrap_or(2) as usize, &stopflag);
+                    let bestmove = search(b, lim, &stopflag);
                     // send bestmove back?
                     let _ = tx.send(bestmove);
                 },
@@ -49,8 +49,35 @@ pub(crate) fn passive(rx: Receiver<SearchCommand>, tx: Sender<Option<Move>>, sto
 }
 
 // for now just chooses a random move when it can
-pub(crate) fn search(board: Board, depth: usize, stopflag: &AtomicBool) -> Option<Move> {
+pub(crate) fn search(board: Board, limits: SearchLimits, stopflag: &AtomicBool) -> Option<Move> {
+    
+
+    let timestamp = Instant::now();
+
     let moves = legal_moves(&board);
+
+    let mut budget = {
+        if limits.movetime.is_some() {Duration::from_millis(limits.movetime.unwrap() as u64)}
+        else {Duration::from_hours(24)} //arbitrary super high value
+    };
+
+    budget = {if board.next == WHITE && limits.wtime.is_some() {
+        let frac = limits.wtime.unwrap() / limits.movestogo.unwrap_or(25).max(1) as i64 ;
+        Duration::from_millis(frac.max(0) as u64).min(budget)
+    }else{
+        if board.next == BLACK && limits.btime.is_some() {
+        let frac = limits.btime.unwrap() / limits.movestogo.unwrap_or(25).max(1) as i64 ;
+        Duration::from_millis(frac.max(0) as u64).min(budget)
+    }else{
+        budget
+    }
+    }
+    };
+
+    budget = budget.max(Duration::from_millis(10)) - Duration::from_millis(10);
+
+    let softbudget = budget*4/5;
+
 
     if moves.is_empty(){
         return None;
@@ -60,16 +87,17 @@ pub(crate) fn search(board: Board, depth: usize, stopflag: &AtomicBool) -> Optio
 
     let mut nodes: u64 = 0;
 
-    //iterative deepening to target depth
-    for d in 1..=depth {
+    //iterative deepening to target depth (if no target depth, arbitrary unreachable value)
+    for d in 1..=limits.depth.unwrap_or(99999) {
         let mut iterbest = out;
         if stopflag.load(Ordering::Relaxed) {break;}
+        if timestamp.elapsed() >= softbudget {break;} 
         let mut bestscore = if board.next == WHITE {-1000000} else {1000000};
         for &m in &moves {
             let mut clone = board.clone();
             let _ = apply_move(&mut clone, m);
 
-            match recsearch(clone, d-1, stopflag, &mut nodes) {
+            match recsearch(clone, d-1, stopflag, &mut nodes, &limits, timestamp, budget) {
                 Some(s) => {
                     if board.next == WHITE && s > bestscore {bestscore = s; iterbest = m;}
                     if board.next == BLACK && s < bestscore {bestscore = s; iterbest = m;}
@@ -88,12 +116,18 @@ pub(crate) fn search(board: Board, depth: usize, stopflag: &AtomicBool) -> Optio
 
 
 // simple minimax implementation
-fn recsearch(board: Board, depth: usize, stopflag: &AtomicBool, nodes: &mut u64) -> Option<i32> {
+fn recsearch(board: Board, depth: u32, stopflag: &AtomicBool, nodes: &mut u64, limits: &SearchLimits, timestamp: Instant, budget: Duration) -> Option<i32> {
 
-    *nodes += 1;
+    
     if *nodes & 1023 == 0 { //every 1024 nodes
         if stopflag.load(Ordering::Relaxed) {return None;}
     }
+    if limits.maxnodes.is_some_and(|n| *nodes >= n) {
+        return None;
+    }
+    if timestamp.elapsed() >= budget {return None;}
+    
+    *nodes += 1;
 
     let moves = legal_moves(&board);
 
@@ -107,7 +141,7 @@ fn recsearch(board: Board, depth: usize, stopflag: &AtomicBool, nodes: &mut u64)
         let mut clone = board.clone();
         let _ = apply_move(&mut clone, m);
 
-        let eval = recsearch(clone, depth - 1, stopflag, nodes)?;
+        let eval = recsearch(clone, depth - 1, stopflag, nodes, limits, timestamp, budget)?;
 
         if board.next == WHITE && eval > out {out = eval;}
         if board.next == BLACK && eval < out {out = eval;}

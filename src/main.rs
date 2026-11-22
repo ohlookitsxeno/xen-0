@@ -120,7 +120,7 @@ fn main() -> io::Result<()> {
                                 "movetime" => {
                                     limits.movetime = args.next().unwrap_or("1000").parse::<u32>().ok();
                                 },
-                                "maxnodes" => {
+                                "nodes" => {
                                     limits.maxnodes = args.next().unwrap_or("1000000").parse::<u64>().ok();
                                 },
                                 "infinite" => {
