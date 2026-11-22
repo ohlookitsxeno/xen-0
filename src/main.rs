@@ -45,7 +45,10 @@ fn main() -> io::Result<()> {
     let stopflag = Arc::new(AtomicBool::new(false));
     let workerstop = Arc::clone(&stopflag);
 
-    let worker = std::thread::spawn(move || search::passive(searchrx, resulttx,workerstop));
+    let ponderflag = Arc::new(AtomicBool::new(false));
+    let workerponder = Arc::clone(&ponderflag);
+
+    let worker = std::thread::spawn(move || search::passive(searchrx, resulttx,workerstop, workerponder));
     
     thread::spawn(move || {
         //the background thread that reads io and sends it to the main thread(s)
@@ -122,15 +125,19 @@ fn main() -> io::Result<()> {
                                 "infinite" => {
                                     limits.infinite = true;
                                 },
+                                "ponder" => {
+                                    limits.pondering = true;
+                                }
                                 _ => {}
                             }
                         }
+                        ponderflag.store(limits.pondering, Ordering::Relaxed);
                         let _ = searchtx.send(Go(mainboard, limits));
                         
                     }
                     Some("ponderhit") => {
                         //send signal to search thread
-                        let _ = searchtx.send(Ponderhit());
+                        ponderflag.store(false, Ordering::Relaxed);
                     }
                     Some("stop") => {
                         //send signal to search thread to stop
@@ -189,6 +196,7 @@ fn main() -> io::Result<()> {
                     Some("uci") => {
                         writeln!(stdout, "id name xen-0 v1.0")?;
                         writeln!(stdout, "id author xeno (Xavier T.)")?;
+                        writeln!(stdout, "option name Ponder type check default false")?;
                         writeln!(stdout, "uciok")?;
                         stdout.flush()?;
                     }

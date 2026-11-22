@@ -19,7 +19,8 @@ pub(crate) struct SearchLimits {
     pub(crate) movetime: Option<u32>,
     pub(crate) depth: Option<u32>, //
     pub(crate) maxnodes: Option<u64>, //
-    pub(crate) infinite: bool //?
+    pub(crate) infinite: bool, //?
+    pub(crate) pondering: bool
 }
 
 pub(crate) enum SearchCommand {
@@ -28,17 +29,23 @@ pub(crate) enum SearchCommand {
     Stop()
 }
 
-pub(crate) fn passive(rx: Receiver<SearchCommand>, tx: Sender<String>, stopflag: Arc<AtomicBool>) {
+pub(crate) fn passive(rx: Receiver<SearchCommand>, tx: Sender<String>, stopflag: Arc<AtomicBool>, ponderflag: Arc<AtomicBool>) {
     loop {
         match rx.recv(){
         Ok(msg) => {
             match msg {
                 //recieved board from main with limits
                 SearchCommand::Go(b, lim) => {
-                    let bestmove = search(b, lim, &stopflag, &tx);
+                    let inf = lim.infinite; //taken out early to not worry about borrowing
+                    let bestmove = search(b, lim, &stopflag, &ponderflag, &tx);
                     // send bestmove back?
+                    while (inf || ponderflag.load(Ordering::Relaxed)) && !stopflag.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(1)); //wait if uci shouldn't get best move
+                    }
+
                     match bestmove {
-                        Some(mv) => {let _ = tx.send(format!("bestmove {}", move_uci(mv)));},
+                        Some((mv, None)) => {let _ = tx.send(format!("bestmove {}", move_uci(mv)));},
+                        Some((mv, Some(pmv))) => {let _ = tx.send(format!("bestmove {} ponder {}", move_uci(mv), move_uci(pmv)));}
                         None => {let _ = tx.send(String::from("bestmove 0000"));}
                     };
                 },
@@ -52,10 +59,11 @@ pub(crate) fn passive(rx: Receiver<SearchCommand>, tx: Sender<String>, stopflag:
 }
 
 // for now just chooses a random move when it can
-pub(crate) fn search(board: Board, limits: SearchLimits, stopflag: &AtomicBool, tx: &Sender<String>) -> Option<Move> {
+pub(crate) fn search(board: Board, limits: SearchLimits, stopflag: &AtomicBool, ponderflag: &AtomicBool, tx: &Sender<String>) -> Option<(Move, Option<Move>)> {
     
 
-    let timestamp = Instant::now();
+    let mut timestamp = Instant::now();
+    let mut pondering = limits.pondering;
 
     let moves = legal_moves(&board);
 
@@ -86,30 +94,34 @@ pub(crate) fn search(board: Board, limits: SearchLimits, stopflag: &AtomicBool, 
         return None;
     }
 
-    let mut out = moves[0];
+    let mut out = (moves[0], None);
 
     let mut nodes: u64 = 0;
 
     //iterative deepening to target depth (if no target depth, arbitrary unreachable value)
     for d in 1..=limits.depth.unwrap_or(99999) {
-        let mut iterbest = out;
+        let mut iterbest: Vec<(Move, Option<Move>)> = Vec::new();
         if stopflag.load(Ordering::Relaxed) {break;}
-        if timestamp.elapsed() >= softbudget {break;} 
+        if pondering && !ponderflag.load(Ordering::Relaxed){pondering = false; timestamp = Instant::now();}
+        if !pondering && !limits.infinite && timestamp.elapsed() >= softbudget {break;} 
         let mut bestscore = if board.next == WHITE {-1000000} else {1000000};
         for &m in &moves {
             let mut clone = board.clone();
             let _ = apply_move(&mut clone, m);
 
-            match recsearch(clone, d-1, stopflag, &mut nodes, &limits, timestamp, budget) {
-                Some(s) => {
-                    if board.next == WHITE && s > bestscore {bestscore = s; iterbest = m;}
-                    if board.next == BLACK && s < bestscore {bestscore = s; iterbest = m;}
+            match recsearch(clone, d-1, i32::MIN, i32::MAX, stopflag, ponderflag, &mut pondering, &mut nodes, &limits, &mut timestamp, budget) {
+                Some((s, ps)) => {
+                    if s == bestscore {
+                        iterbest.push((m, ps));
+                    }
+                    if board.next == WHITE && s > bestscore {bestscore = s; iterbest.clear(); iterbest.push((m, ps));}
+                    if board.next == BLACK && s < bestscore {bestscore = s; iterbest.clear(); iterbest.push((m, ps));}  
                 },
                 None => {return Some(out);}
             };            
         }
         if !stopflag.load(Ordering::Relaxed) {
-            out = iterbest;
+            out = iterbest[fastrand::usize(..iterbest.len())];
         }
 
         let timing = timestamp.elapsed().as_millis();
@@ -133,37 +145,48 @@ pub(crate) fn search(board: Board, limits: SearchLimits, stopflag: &AtomicBool, 
 
 
 // simple minimax implementation
-fn recsearch(board: Board, depth: u32, stopflag: &AtomicBool, nodes: &mut u64, limits: &SearchLimits, timestamp: Instant, budget: Duration) -> Option<i32> {
+fn recsearch(board: Board, depth: u32, mut alpha: i32, mut beta: i32, stopflag: &AtomicBool, ponderflag: &AtomicBool, pondering: &mut bool, nodes: &mut u64, limits: &SearchLimits, timestamp: &mut Instant, budget: Duration) -> Option<(i32, Option<Move>)> {
 
     
     if *nodes & 1023 == 0 { //every 1024 nodes
         if stopflag.load(Ordering::Relaxed) {return None;}
+        if *pondering && !ponderflag.load(Ordering::Relaxed){
+            *pondering = false; *timestamp = Instant::now();
+        }
     }
     if limits.maxnodes.is_some_and(|n| *nodes >= n) {
         return None;
     }
-    if timestamp.elapsed() >= budget {return None;}
+    if !*pondering && !limits.infinite && timestamp.elapsed() >= budget {return None;}
     
     *nodes += 1;
 
     let moves = legal_moves(&board);
 
     if moves.is_empty() || depth == 0 {
-        return Some(evaluate(&board, &moves));
+        return Some((evaluate(&board, &moves), None));
     }
 
     let mut out = if board.next == WHITE {-1000000} else {1000000};
+    let mut best_mv = None;
 
     for m in moves {
         let mut clone = board.clone();
         let _ = apply_move(&mut clone, m);
 
-        let eval = recsearch(clone, depth - 1, stopflag, nodes, limits, timestamp, budget)?;
+        let (eval, _) = recsearch(clone, depth - 1, alpha, beta, stopflag, ponderflag, pondering, nodes, limits, timestamp, budget)?;
 
-        if board.next == WHITE && eval > out {out = eval;}
-        if board.next == BLACK && eval < out {out = eval;}
+        if board.next == WHITE {
+            if eval > out {out = eval; best_mv = Some(m);}
+            alpha = alpha.max(out);
+        }
+        else {
+            if eval < out {out = eval; best_mv = Some(m);}
+            beta = beta.min(out);}
+
+        if alpha >= beta {break;}
     }
-    Some(out)
+    Some((out, best_mv))
 }
 
 /* 
