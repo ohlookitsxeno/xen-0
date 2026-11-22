@@ -39,7 +39,7 @@ fn main() -> io::Result<()> {
 
     //this allows communication between this and search thread
     let (searchtx, searchrx) = channel::<SearchCommand>();
-    let (resulttx, resultrx) = channel::<Option<board::Move>>();
+    let (resulttx, resultrx) = channel::<String>();
     
 
     let stopflag = Arc::new(AtomicBool::new(false));
@@ -75,12 +75,8 @@ fn main() -> io::Result<()> {
         };
 
          match resultrx.try_recv() {
-            Ok(Some(mv)) => {
-                writeln!(stdout, "bestmove {}", move_uci(mv))?;
-                stdout.flush()?;
-            }
-            Ok(None) => {
-                writeln!(stdout, "bestmove 0000")?;
+            Ok(string) => {
+                writeln!(stdout, "{}", string)?;
                 stdout.flush()?;
             }
             Err(TryRecvError::Empty) => {}

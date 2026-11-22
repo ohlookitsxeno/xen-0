@@ -7,7 +7,7 @@
 
 use std::{sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{Receiver, Sender, TryRecvError}}, time::{Duration, Instant}};
 
-use crate::{board::{self, BLACK, Board, Move, WHITE, apply_move}, evaluation::evaluate, moves::legal_moves};
+use crate::{board::{self, BLACK, Board, Move, WHITE, apply_move, move_uci, uci_move}, evaluation::evaluate, moves::legal_moves};
 
 #[derive(Default)]
 pub(crate) struct SearchLimits {
@@ -28,16 +28,19 @@ pub(crate) enum SearchCommand {
     Stop()
 }
 
-pub(crate) fn passive(rx: Receiver<SearchCommand>, tx: Sender<Option<Move>>, stopflag: Arc<AtomicBool>) {
+pub(crate) fn passive(rx: Receiver<SearchCommand>, tx: Sender<String>, stopflag: Arc<AtomicBool>) {
     loop {
         match rx.recv(){
         Ok(msg) => {
             match msg {
                 //recieved board from main with limits
                 SearchCommand::Go(b, lim) => {
-                    let bestmove = search(b, lim, &stopflag);
+                    let bestmove = search(b, lim, &stopflag, &tx);
                     // send bestmove back?
-                    let _ = tx.send(bestmove);
+                    match bestmove {
+                        Some(mv) => {let _ = tx.send(format!("bestmove {}", move_uci(mv)));},
+                        None => {let _ = tx.send(String::from("bestmove 0000"));}
+                    };
                 },
                 SearchCommand::Ponderhit() =>{},
                 SearchCommand::Stop() => {},
@@ -49,7 +52,7 @@ pub(crate) fn passive(rx: Receiver<SearchCommand>, tx: Sender<Option<Move>>, sto
 }
 
 // for now just chooses a random move when it can
-pub(crate) fn search(board: Board, limits: SearchLimits, stopflag: &AtomicBool) -> Option<Move> {
+pub(crate) fn search(board: Board, limits: SearchLimits, stopflag: &AtomicBool, tx: &Sender<String>) -> Option<Move> {
     
 
     let timestamp = Instant::now();
@@ -108,6 +111,20 @@ pub(crate) fn search(board: Board, limits: SearchLimits, stopflag: &AtomicBool) 
         if !stopflag.load(Ordering::Relaxed) {
             out = iterbest;
         }
+
+        let timing = timestamp.elapsed().as_millis();
+        let nps = 1000000000 * u128::from(nodes) / timestamp.elapsed().as_nanos().max(1);
+
+        let mut info = format!("info depth {d} time {timing} nodes {nodes} nps {nps}");
+        if bestscore.abs() != 100000 {
+            if board.next==WHITE{
+                info.push_str(&format!(" score cp {bestscore}"));
+            }else{
+                bestscore *= -1;
+                info.push_str(&format!(" score cp {bestscore}"));
+            }
+        }
+        let _ = tx.send(info);
     }
 
 
