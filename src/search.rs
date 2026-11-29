@@ -7,7 +7,7 @@
 
 use std::{sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{Receiver, Sender, TryRecvError}}, time::{Duration, Instant}};
 
-use crate::{board::{self, BLACK, Board, Move, WHITE, apply_move, move_uci, uci_move}, evaluation::evaluate, moves::legal_moves};
+use crate::{attacks::attackers, board::{self, BLACK, Board, KING, Move, PAWN, WHITE, apply_move, board_has, color_board, move_uci, uci_move}, evaluation::evaluate, moves::legal_moves};
 
 #[derive(Default)]
 pub(crate) struct SearchLimits {
@@ -109,7 +109,7 @@ pub(crate) fn search(board: Board, limits: SearchLimits, stopflag: &AtomicBool, 
             let mut clone = board.clone();
             let _ = apply_move(&mut clone, m);
 
-            match recsearch(clone, d-1, i32::MIN, i32::MAX, stopflag, ponderflag, &mut pondering, &mut nodes, &limits, &mut timestamp, budget) {
+            match recsearch(clone, i64::from(d-1), i32::MIN, i32::MAX, stopflag, ponderflag, &mut pondering, &mut nodes, &limits, &mut timestamp, budget) {
                 Some((s, ps)) => {
                     if s == bestscore {
                         iterbest.push((m, ps));
@@ -145,7 +145,7 @@ pub(crate) fn search(board: Board, limits: SearchLimits, stopflag: &AtomicBool, 
 
 
 // simple minimax implementation
-fn recsearch(board: Board, depth: u32, mut alpha: i32, mut beta: i32, stopflag: &AtomicBool, ponderflag: &AtomicBool, pondering: &mut bool, nodes: &mut u64, limits: &SearchLimits, timestamp: &mut Instant, budget: Duration) -> Option<(i32, Option<Move>)> {
+fn recsearch(board: Board, depth: i64, mut alpha: i32, mut beta: i32, stopflag: &AtomicBool, ponderflag: &AtomicBool, pondering: &mut bool, nodes: &mut u64, limits: &SearchLimits, timestamp: &mut Instant, budget: Duration) -> Option<(i32, Option<Move>)> {
 
     
     if *nodes & 1023 == 0 { //every 1024 nodes
@@ -161,14 +161,43 @@ fn recsearch(board: Board, depth: u32, mut alpha: i32, mut beta: i32, stopflag: 
     
     *nodes += 1;
 
-    let moves = legal_moves(&board);
+    let mut moves = legal_moves(&board);
 
-    if moves.is_empty() || depth == 0 {
+    const MAX_Q: i64 = 8; //how far quiescence can search
+
+    if moves.is_empty() || depth <= -MAX_Q {
         return Some((evaluate(&board, &moves), None));
     }
 
     let mut out = if board.next == WHITE {-1000000} else {1000000};
     let mut best_mv = None;
+
+    if depth <= 0 { //where quiescence does its search
+        //see https://chessprogramming.org/Quiescence_Search for more information
+
+        let q_enemy = color_board(&board, 1-board.next);
+        let q_all = q_enemy | color_board(&board, board.next);
+
+        if 0 == attackers(&board, 1-board.next, q_all, 
+            board.boards[board.next][KING].trailing_zeros()){
+            
+            out = evaluate(&board, &moves); //stand pat score
+
+            if board.next == WHITE {alpha = alpha.max(out);}
+            else {beta = beta.min(out);}
+
+            if alpha >= beta {
+                return Some((out, None));
+            }
+
+            moves.retain(|m| {
+                m.promotion.is_some() ||
+                board_has(q_enemy, m.to) ||
+                (board.enp == Some(m.to) && board_has(board.boards[board.next][PAWN], m.from))
+            });
+
+        }
+    }
 
     for m in moves {
         let mut clone = board.clone();
