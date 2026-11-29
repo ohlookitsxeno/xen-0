@@ -194,7 +194,7 @@ fn main() -> io::Result<()> {
                     }
                     Some("isready") => {writeln!(stdout, "readyok")?;stdout.flush()?;}
                     Some("uci") => {
-                        writeln!(stdout, "id name xen-0 v1.0")?;
+                        writeln!(stdout, "id name xen-0 v1")?;
                         writeln!(stdout, "id author xeno (Xavier T.)")?;
                         writeln!(stdout, "option name Ponder type check default false")?;
                         writeln!(stdout, "uciok")?;
